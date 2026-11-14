@@ -3,6 +3,7 @@ import io
 import os
 import re
 import secrets
+import time
 import wave
 
 from fastapi import (
@@ -10,9 +11,10 @@ from fastapi import (
     File,
     Header,
     HTTPException,
+    Request,
     UploadFile,
 )
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
 from openai import (
@@ -31,12 +33,12 @@ from openai import (
 
 api_key = os.getenv(
     "OPENAI_API_KEY",
-    ""
+    "",
 ).strip()
 
 robot_token = os.getenv(
     "ROBI_TOKEN",
-    ""
+    "",
 ).strip()
 
 if not api_key:
@@ -49,27 +51,27 @@ if len(robot_token) < 24:
         "ROBI_TOKEN must contain at least 24 characters"
     )
 
-# Kõne tekstiks muutmise mudel.
+# Kõne tekstiks muutmine.
 speech_model = os.getenv(
     "TRANSCRIBE_MODEL",
-    "gpt-4o-mini-transcribe"
+    "gpt-4o-mini-transcribe",
 ).strip()
 
-# Küsimustele vastamise mudel.
+# Küsimustele vastamine.
 answer_model = os.getenv(
     "AI_MODEL",
-    "gpt-4.1-mini"
+    "gpt-4.1-mini",
 ).strip()
 
-# Teksti kõneks muutmise mudel ja hääl.
+# Teksti ettelugemine.
 speech_output_model = os.getenv(
     "TTS_MODEL",
-    "gpt-4o-mini-tts"
+    "gpt-4o-mini-tts",
 ).strip()
 
 speech_voice = os.getenv(
     "TTS_VOICE",
-    "coral"
+    "coral",
 ).strip()
 
 if not all(
@@ -92,18 +94,28 @@ client = AsyncOpenAI(
 
 app = FastAPI(
     title="Robi AI server",
-    version="5-speech",
+    version="6-bluetooth-speech",
 )
 
-# Töötlen korraga ühte OpenAI-ga seotud päringut.
+# Kõnetuvastust, vastuse loomist ja kõnesünteesi
+# töötlen ühe ühise järjekorra kaudu.
 request_lock = asyncio.Lock()
 
 max_audio_bytes = 1024 * 1024
 
-# Viimast saabunud salvestust hoian ajutiselt RAM-is.
-# Serveri taaskäivitamisel salvestus kaob.
+# Viimane mikrofoni salvestus asub ajutiselt RAM-is.
 last_audio = b""
 last_audio_stage = ""
+
+# Aktiveerimist eiran kõlari töötamise ajal.
+voice_pause_until = 0.0
+
+playback_max_seconds = 120.0
+playback_tail_seconds = 4.0
+
+# Tunnus aitab vältida seda, et vanema päringu lõpp
+# muudaks kogemata uuema ettelugemise pausi.
+playback_generation = 0
 
 
 # ==========================================
@@ -114,9 +126,13 @@ robi_instructions = """
 Sa oled Robi, sõbralik lauapealne tehisintellektil põhinev assistent.
 
 Vasta kasutaja küsimuse keeles.
+Kui küsimus on vene keeles, vasta vene keeles ja kasuta kirillitsat.
+Kui küsimus on eesti keeles, vasta eesti keeles.
+
 Kasuta lihtsat ja arusaadavat sõnastust.
 Vasta tavaliselt 1–3 lühikese lausega.
-Vastus kuvatakse väikesel ekraanil ja hiljem loetakse ette.
+Hoia vastus üldjuhul alla 700 tähemärgi, et seda oleks mugav
+väikesel ekraanil lugeda ja kõlari kaudu kuulata.
 Ära kasuta Markdowni, tabeleid ega emotikone.
 
 Sul ei ole praegu ligipääsu roboti anduritele, ilmateenusele,
@@ -155,6 +171,78 @@ def check_token(token: str | None):
 
 
 # ==========================================
+# AKTIVEERIMISE PAUS ETTELUGEMISE AJAL
+# ==========================================
+
+def playback_is_paused() -> bool:
+    return time.monotonic() < voice_pause_until
+
+
+def begin_playback_pause() -> int:
+    global voice_pause_until
+    global playback_generation
+
+    playback_generation += 1
+
+    voice_pause_until = (
+        time.monotonic() + playback_max_seconds
+    )
+
+    return playback_generation
+
+
+def finish_playback_pause():
+    global voice_pause_until
+    global playback_generation
+
+    playback_generation += 1
+
+    # Ootan veidi ka pärast heli lõppu.
+    voice_pause_until = (
+        time.monotonic() + playback_tail_seconds
+    )
+
+
+def paused_wake_response() -> dict:
+    return {
+        "text": "",
+        "activated": False,
+        "command": "",
+        "next": "wait",
+        "status": "playback_pause",
+    }
+
+
+@app.middleware("http")
+async def pause_wake_during_playback(
+    request: Request,
+    call_next,
+):
+    # Peatan aktiveerimispäringu enne helifaili töötlemist.
+    # Nii ei kuluta kõlari heli kontrollimine OpenAI API-t.
+    if (
+        request.method == "POST"
+        and request.url.path == "/wake"
+        and playback_is_paused()
+    ):
+        try:
+            check_token(
+                request.headers.get("x-robi-token")
+            )
+        except HTTPException as error:
+            return JSONResponse(
+                status_code=error.status_code,
+                content={"detail": error.detail},
+            )
+
+        return JSONResponse(
+            content=paused_wake_response()
+        )
+
+    return await call_next(request)
+
+
+# ==========================================
 # HELIFAILI LUGEMINE JA KONTROLL
 # ==========================================
 
@@ -181,8 +269,7 @@ async def read_audio(audio: UploadFile) -> bytes:
     finally:
         await audio.close()
 
-    # Kontrollin ESP32 saadetud WAV-faili:
-    # üks kanal, PCM16, 8000 või 16000 Hz.
+    # ESP32 saadab ühekanalilise PCM16 WAV-faili.
 
     try:
         with wave.open(
@@ -265,8 +352,6 @@ def api_error(
         status = error.status_code
         error_code = None
 
-        # Loen ainult vea koodi.
-        # Võtmeid ega täielikku veavastust logisse ei kirjuta.
         if isinstance(error.body, dict):
             error_data = error.body.get(
                 "error",
@@ -279,6 +364,7 @@ def api_error(
                 if isinstance(value, str):
                     error_code = value[:100]
 
+        # Salajasi võtmeid logisse ei kirjuta.
         print(
             f"OpenAI error. Stage: {stage}, "
             f"HTTP: {status}, code: {error_code}",
@@ -373,9 +459,10 @@ def contains_wake_word(text: str) -> bool:
         normalized,
     ).strip()
 
-    # Otsin eraldi sõna "robi".
+    # Toetan nime ladina ja vene kirjapilti.
+    # Näiteks "Robi", "Hei Robi" ja "Роби".
     return re.search(
-        r"\brobi\b",
+        r"\b(?:robi|роби)\b",
         normalized,
     ) is not None
 
@@ -429,6 +516,8 @@ async def generate_speech(text: str) -> bytes:
             instructions=(
                 "Speak clearly, warmly and calmly. "
                 "Use the language of the supplied text. "
+                "If the text is Russian, speak Russian. "
+                "If the text is Estonian, speak Estonian. "
                 "Read the supplied text without adding words."
             ),
             response_format="wav",
@@ -460,12 +549,12 @@ async def generate_speech(text: str) -> bytes:
 
 @app.get("/")
 async def home():
-    # See kontroll ei tee tasulist OpenAI API päringut.
+    # See kontroll ei tee tasulist API-päringut.
     return {
         "status": "ok",
         "service": "Robi AI server",
         "wake_word": "Robi",
-        "version": "5-speech",
+        "version": "6-bluetooth-speech",
         "speech_enabled": True,
     }
 
@@ -481,7 +570,15 @@ async def detect_wake(
 ):
     check_token(x_robi_token)
 
+    if playback_is_paused():
+        await audio.close()
+        return paused_wake_response()
+
     data = await read_audio(audio)
+
+    # Paus võis alata faili üleslaadimise ajal.
+    if playback_is_paused():
+        return paused_wake_response()
 
     if request_lock.locked():
         raise HTTPException(
@@ -490,9 +587,22 @@ async def detect_wake(
         )
 
     async with request_lock:
-        remember_audio(data, "wake")
+        if playback_is_paused():
+            return paused_wake_response()
 
+        generation_before = playback_generation
+
+        remember_audio(data, "wake")
         text = await transcribe(data)
+
+        # Kui ettelugemine algas kõnetuvastuse ajal,
+        # ei aktiveeri robotit selle vana salvestuse põhjal.
+        if (
+            playback_is_paused()
+            or generation_before != playback_generation
+        ):
+            return paused_wake_response()
+
         detected = contains_wake_word(text)
 
     return {
@@ -537,8 +647,7 @@ async def read_question(
 
         answer = await create_answer(question)
 
-    # Kõne loon eraldi /speech päringuga.
-    # Senine ESP32 küsimuste saatmise kood töötab edasi.
+    # Ekraan küsib ettelugemise eraldi /speech kaudu.
     return {
         "text": question,
         "answer": answer,
@@ -548,7 +657,7 @@ async def read_question(
 
 
 # ==========================================
-# TEKSTI ETTELUGEMISE PÄRING
+# ETTELUGEMISE PÄRING
 # ==========================================
 
 class SpeechRequest(BaseModel):
@@ -589,14 +698,46 @@ async def create_speech(
             detail="Speech text must not be empty",
         )
 
-    if request_lock.locked():
-        raise HTTPException(
-            status_code=429,
-            detail="Server is busy. Try again later.",
-        )
+    # Alustan aktiveerimise pausi kohe.
+    # Juba käivitatud /wake ei tohi enam robotit aktiveerida.
+    generation = begin_playback_pause()
 
-    async with request_lock:
+    try:
+        # Annan võimalikule eelmisele päringule aega lõppeda.
+        await asyncio.wait_for(
+            request_lock.acquire(),
+            timeout=50.0,
+        )
+    except asyncio.TimeoutError:
+        if generation == playback_generation:
+            finish_playback_pause()
+
+        raise HTTPException(
+            status_code=503,
+            detail="Server is busy. Speech request timed out.",
+        )
+    except BaseException:
+        if generation == playback_generation:
+            finish_playback_pause()
+        raise
+
+    try:
         audio_data = await generate_speech(text)
+
+        # Uuendan varuaega pärast heli valmimist.
+        if generation == playback_generation:
+            global voice_pause_until
+            voice_pause_until = (
+                time.monotonic() + playback_max_seconds
+            )
+
+    except BaseException:
+        if generation == playback_generation:
+            finish_playback_pause()
+        raise
+
+    finally:
+        request_lock.release()
 
     return Response(
         content=audio_data,
@@ -608,6 +749,24 @@ async def create_speech(
             "Cache-Control": "no-store",
         },
     )
+
+
+# ==========================================
+# ETTELUGEMISE LÕPU TEADE EKRAANILT
+# ==========================================
+
+@app.post("/playback-done")
+async def playback_done(
+    x_robi_token: str | None = Header(default=None),
+):
+    check_token(x_robi_token)
+
+    finish_playback_pause()
+
+    return {
+        "status": "ok",
+        "wake_resumes_after_seconds": playback_tail_seconds,
+    }
 
 
 # ==========================================
