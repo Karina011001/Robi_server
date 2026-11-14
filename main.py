@@ -13,31 +13,38 @@ from openai import AsyncOpenAI, APIConnectionError, APIStatusError
 # SEADED
 # ==========================================
 
-# Võtmed salvestan Renderi keskkonnamuutujatesse.
-# GitHubi ega ESP32 ekraani koodi OpenAI võtit ei lisa.
+# Võtmed loen Renderi keskkonnamuutujatest.
+# Salajasi väärtusi sellesse faili ei kirjuta.
 
-api_key = os.environ["OPENAI_API_KEY"].strip()
-robot_token = os.environ["ROBI_TOKEN"].strip()
+api_key = os.getenv("OPENAI_API_KEY", "").strip()
+robot_token = os.getenv("ROBI_TOKEN", "").strip()
 
 if not api_key:
-    raise RuntimeError("OPENAI_API_KEY is empty")
+    raise RuntimeError(
+        "Add OPENAI_API_KEY in Render Environment"
+    )
 
 if len(robot_token) < 24:
     raise RuntimeError(
         "ROBI_TOKEN must contain at least 24 characters"
     )
 
-# Kõne tekstiks muutmiseks kasutan eraldi mudelit.
+# Kõnetuvastuse mudel.
 speech_model = os.getenv(
     "TRANSCRIBE_MODEL",
     "gpt-4o-mini-transcribe"
-)
+).strip()
 
-# Vastuse koostamiseks kasutan tekstimudelit.
+# Küsimustele vastamise mudel.
 answer_model = os.getenv(
     "AI_MODEL",
     "gpt-4.1-mini"
-)
+).strip()
+
+if not speech_model or not answer_model:
+    raise RuntimeError(
+        "TRANSCRIBE_MODEL and AI_MODEL must not be empty"
+    )
 
 client = AsyncOpenAI(
     api_key=api_key,
@@ -45,9 +52,12 @@ client = AsyncOpenAI(
     max_retries=0
 )
 
-app = FastAPI(title="Robi AI server")
+app = FastAPI(
+    title="Robi AI server",
+    version="3-diagnostics"
+)
 
-# Töötlen korraga ühte roboti päringut.
+# Töötlen korraga ühte päringut.
 request_lock = asyncio.Lock()
 
 max_audio_bytes = 1024 * 1024
@@ -62,8 +72,8 @@ Sa oled Robi, sõbralik lauapealne tehisintellektil põhinev assistent.
 
 Vasta kasutaja küsimuse keeles.
 Kasuta lihtsat ja arusaadavat sõnastust.
-Vasta tavaliselt 1–3 lühikese lausega, sest vastus kuvatakse
-väikesel ekraanil ja hiljem loetakse ette.
+Vasta tavaliselt 1–3 lühikese lausega.
+Vastus kuvatakse väikesel ekraanil ja hiljem loetakse ette.
 Ära kasuta Markdowni, tabeleid ega emotikone.
 
 Sul ei ole praegu ligipääsu roboti anduritele, ilmateenusele,
@@ -83,10 +93,20 @@ või käivitada taimeri, selgita, et see funktsioon pole veel
 # ==========================================
 
 def check_token(token: str | None):
-    if not token or not secrets.compare_digest(
-        token,
-        robot_token
-    ):
+    # Kontrollin, kas päring sisaldab õiget roboti tokenit.
+    if not token:
+        raise HTTPException(
+            status_code=401,
+            detail="Missing robot token"
+        )
+
+    # Võrdlen baite, et võrdlus töötaks ka Unicode'i korral.
+    correct_token = secrets.compare_digest(
+        token.encode("utf-8"),
+        robot_token.encode("utf-8")
+    )
+
+    if not correct_token:
         raise HTTPException(
             status_code=401,
             detail="Invalid robot token"
@@ -94,7 +114,7 @@ def check_token(token: str | None):
 
 
 # ==========================================
-# HELIFAILI LUGEMINE JA KONTROLL
+# HELIFAILI LUGEMINE
 # ==========================================
 
 async def read_audio(audio: UploadFile) -> bytes:
@@ -112,13 +132,13 @@ async def read_audio(audio: UploadFile) -> bytes:
             if len(data) > max_audio_bytes:
                 raise HTTPException(
                     status_code=413,
-                    detail="Audio is too large"
+                    detail="Audio is too large. Maximum size is 1 MB"
                 )
     finally:
         await audio.close()
 
-    # ESP32 saadab monoheli WAV-vormingus:
-    # PCM16, sagedusega 8000 või 16000 Hz.
+    # Kontrollin, kas saabunud fail on sobiv WAV.
+    # Kasutan monoheli: PCM16, 8000 või 16000 Hz.
 
     try:
         with wave.open(io.BytesIO(data), "rb") as recording:
@@ -166,44 +186,78 @@ async def read_audio(audio: UploadFile) -> bytes:
 # OPENAI VIGADE TÖÖTLEMINE
 # ==========================================
 
-def api_error(error: Exception) -> HTTPException:
+def api_error(
+    error: Exception,
+    stage: str
+) -> HTTPException:
+
     if isinstance(error, APIConnectionError):
+        # Salajasi võtmeid ega helisalvestist logisse ei kirjuta.
+        print(
+            f"OpenAI connection error. Stage: {stage}",
+            flush=True
+        )
+
         return HTTPException(
             status_code=502,
-            detail="Cannot connect to OpenAI API"
+            detail={
+                "stage": stage,
+                "message": "Cannot connect to OpenAI API"
+            }
         )
 
     if isinstance(error, APIStatusError):
         status = error.status_code
+        error_code = None
 
-        # Kuvan vea staatuse, kuid mitte salajasi võtmeid.
+        # Loen vastusest ainult vea koodi.
+        if isinstance(error.body, dict):
+            error_data = error.body.get(
+                "error",
+                error.body
+            )
+
+            if isinstance(error_data, dict):
+                value = error_data.get("code")
+
+                if isinstance(value, str):
+                    error_code = value[:100]
+
         print(
-            f"OpenAI request failed. HTTP status: {status}",
+            f"OpenAI error. Stage: {stage}, "
+            f"HTTP: {status}, code: {error_code}",
             flush=True
         )
 
         messages = {
             400: "OpenAI rejected the request parameters",
-            401: "OpenAI API key is invalid or revoked",
-            403: "OpenAI denied access to this resource",
-            404: "OpenAI model or resource was not found",
+            401: "Check OPENAI_API_KEY in Render",
+            403: "OpenAI denied access",
+            404: "Check the selected model and its availability",
             429: "OpenAI quota or rate limit reached"
         }
 
-        message = messages.get(
-            status,
-            "OpenAI API request failed"
-        )
-
         return HTTPException(
             status_code=503 if status == 429 else 502,
-            detail=f"{message}. OpenAI HTTP status: {status}"
+            detail={
+                "stage": stage,
+                "openai_status": status,
+                "openai_code": error_code,
+                "message": messages.get(
+                    status,
+                    "OpenAI API request failed"
+                )
+            }
         )
 
     return HTTPException(
         status_code=500,
-        detail="Unexpected server error"
+        detail={
+            "stage": stage,
+            "message": "Unexpected server error"
+        }
     )
+
 
 # ==========================================
 # KÕNETUVASTUS
@@ -211,15 +265,23 @@ def api_error(error: Exception) -> HTTPException:
 
 async def transcribe(data: bytes) -> str:
     try:
+        # Saadan helifaili kõnetuvastuse mudelile.
         result = await client.audio.transcriptions.create(
             model=speech_model,
-            file=("recording.wav", data, "audio/wav")
+            file=(
+                "recording.wav",
+                data,
+                "audio/wav"
+            )
         )
 
         return result.text.strip()
 
     except (APIConnectionError, APIStatusError) as error:
-        raise api_error(error) from error
+        raise api_error(
+            error,
+            "transcription"
+        ) from error
 
 
 # ==========================================
@@ -227,15 +289,29 @@ async def transcribe(data: bytes) -> str:
 # ==========================================
 
 def contains_wake_word(text: str) -> bool:
-    # Muudan teksti väiketähtedeks ja eemaldan kirjavahemärgid.
+    # Muudan teksti väiketähtedeks.
     normalized = text.casefold()
-    normalized = re.sub(r"[^\w\s]", " ", normalized)
-    normalized = re.sub(r"\s+", " ", normalized).strip()
+
+    # Eemaldan kirjavahemärgid ja liigsed tühikud.
+    normalized = re.sub(
+        r"[^\w\s]",
+        " ",
+        normalized
+    )
+
+    normalized = re.sub(
+        r"\s+",
+        " ",
+        normalized
+    ).strip()
 
     # Otsin eraldi sõna "robi".
-    # Näiteks "Robi!", "Robi" ja "Hei Robi" sobivad.
+    # "Robi!" ja "Hei Robi" sobivad.
     # Sõna "robot" ei sobi.
-    return re.search(r"\brobi\b", normalized) is not None
+    return re.search(
+        r"\brobi\b",
+        normalized
+    ) is not None
 
 
 # ==========================================
@@ -244,6 +320,7 @@ def contains_wake_word(text: str) -> bool:
 
 async def create_answer(question: str) -> str:
     try:
+        # Saadan tuvastatud küsimuse tekstimudelile.
         result = await client.responses.create(
             model=answer_model,
             instructions=robi_instructions,
@@ -252,18 +329,24 @@ async def create_answer(question: str) -> str:
             store=False
         )
 
-        answer = result.output_text.strip()
+        answer = (result.output_text or "").strip()
 
         if not answer:
             raise HTTPException(
                 status_code=502,
-                detail="AI returned an empty answer"
+                detail={
+                    "stage": "answer",
+                    "message": "AI returned an empty answer"
+                }
             )
 
         return answer
 
     except (APIConnectionError, APIStatusError) as error:
-        raise api_error(error) from error
+        raise api_error(
+            error,
+            "answer"
+        ) from error
 
 
 # ==========================================
@@ -272,12 +355,13 @@ async def create_answer(question: str) -> str:
 
 @app.get("/")
 async def home():
-    # See kontroll ei tee tasulist OpenAI päringut.
+    # See kontroll ei saada OpenAI-le tasulist päringut.
+    # Versiooni järgi näen, kas uus kood on käivitunud.
     return {
         "status": "ok",
         "service": "Robi AI server",
         "wake_word": "Robi",
-        "version": "2"
+        "version": "3-diagnostics"
     }
 
 
@@ -343,7 +427,7 @@ async def read_question(
                 "command": "VOICE;DONE"
             }
 
-        # Seejärel saadan küsimuse AI-le.
+        # Seejärel koostab AI küsimusele vastuse.
         answer = await create_answer(question)
 
     return {
