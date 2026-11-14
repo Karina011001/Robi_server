@@ -170,26 +170,40 @@ def api_error(error: Exception) -> HTTPException:
     if isinstance(error, APIConnectionError):
         return HTTPException(
             status_code=502,
-            detail="Cannot reach OpenAI API"
+            detail="Cannot connect to OpenAI API"
         )
 
     if isinstance(error, APIStatusError):
-        if error.status_code == 429:
-            return HTTPException(
-                status_code=503,
-                detail="OpenAI quota or rate limit reached"
-            )
+        status = error.status_code
+
+        # Kuvan vea staatuse, kuid mitte salajasi võtmeid.
+        print(
+            f"OpenAI request failed. HTTP status: {status}",
+            flush=True
+        )
+
+        messages = {
+            400: "OpenAI rejected the request parameters",
+            401: "OpenAI API key is invalid or revoked",
+            403: "OpenAI denied access to this resource",
+            404: "OpenAI model or resource was not found",
+            429: "OpenAI quota or rate limit reached"
+        }
+
+        message = messages.get(
+            status,
+            "OpenAI API request failed"
+        )
 
         return HTTPException(
-            status_code=502,
-            detail="OpenAI API request failed"
+            status_code=503 if status == 429 else 502,
+            detail=f"{message}. OpenAI HTTP status: {status}"
         )
 
     return HTTPException(
         status_code=500,
         detail="Unexpected server error"
     )
-
 
 # ==========================================
 # KÕNETUVASTUS
