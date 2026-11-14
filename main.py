@@ -9,19 +9,34 @@ from fastapi import FastAPI, File, Header, HTTPException, UploadFile
 from openai import AsyncOpenAI, APIConnectionError, APIStatusError
 
 
-# Võtmed lisan Renderi keskkonnamuutujatesse.
-# GitHubi neid ei kirjuta.
-api_key = os.environ["OPENAI_API_KEY"]
-robot_token = os.environ["ROBI_TOKEN"]
+# ==========================================
+# SEADED
+# ==========================================
+
+# Võtmed salvestan Renderi keskkonnamuutujatesse.
+# GitHubi ega ESP32 ekraani koodi OpenAI võtit ei lisa.
+
+api_key = os.environ["OPENAI_API_KEY"].strip()
+robot_token = os.environ["ROBI_TOKEN"].strip()
+
+if not api_key:
+    raise RuntimeError("OPENAI_API_KEY is empty")
 
 if len(robot_token) < 24:
-    raise RuntimeError("ROBI_TOKEN must contain at least 24 characters")
+    raise RuntimeError(
+        "ROBI_TOKEN must contain at least 24 characters"
+    )
 
-
-# Mudeli saan hiljem Renderi seadetes muuta.
-model_name = os.getenv(
+# Kõne tekstiks muutmiseks kasutan eraldi mudelit.
+speech_model = os.getenv(
     "TRANSCRIBE_MODEL",
     "gpt-4o-mini-transcribe"
+)
+
+# Vastuse koostamiseks kasutan tekstimudelit.
+answer_model = os.getenv(
+    "AI_MODEL",
+    "gpt-4.1-mini"
 )
 
 client = AsyncOpenAI(
@@ -30,22 +45,57 @@ client = AsyncOpenAI(
     max_retries=0
 )
 
-app = FastAPI(title="Robi server")
+app = FastAPI(title="Robi AI server")
 
-# Töötlen korraga ühte helisalvestist.
-audio_lock = asyncio.Lock()
+# Töötlen korraga ühte roboti päringut.
+request_lock = asyncio.Lock()
 
 max_audio_bytes = 1024 * 1024
 
 
+# ==========================================
+# ROBI VASTAMISE JUHISED
+# ==========================================
+
+robi_instructions = """
+Sa oled Robi, sõbralik lauapealne tehisintellektil põhinev assistent.
+
+Vasta kasutaja küsimuse keeles.
+Kasuta lihtsat ja arusaadavat sõnastust.
+Vasta tavaliselt 1–3 lühikese lausega, sest vastus kuvatakse
+väikesel ekraanil ja hiljem loetakse ette.
+Ära kasuta Markdowni, tabeleid ega emotikone.
+
+Sul ei ole praegu ligipääsu roboti anduritele, ilmateenusele,
+kasutaja märkmetele ega meeldetuletuste süsteemile.
+
+Ära mõtle välja praegust ilma, kellaaega ega andurite näite.
+Kui nendele andmetele pole ligipääsu, ütle seda lühidalt.
+
+Kui kasutaja palub salvestada märkme, määrata meeldetuletuse
+või käivitada taimeri, selgita, et see funktsioon pole veel
+ühendatud. Ära kinnita toimingut, mida pole tegelikult tehtud.
+"""
+
+
+# ==========================================
+# ROBOTI TOKENI KONTROLL
+# ==========================================
+
 def check_token(token: str | None):
-    # Kontrollin, kas päring tuli minu robotilt.
-    if not token or not secrets.compare_digest(token, robot_token):
+    if not token or not secrets.compare_digest(
+        token,
+        robot_token
+    ):
         raise HTTPException(
             status_code=401,
             detail="Invalid robot token"
         )
 
+
+# ==========================================
+# HELIFAILI LUGEMINE JA KONTROLL
+# ==========================================
 
 async def read_audio(audio: UploadFile) -> bytes:
     data = bytearray()
@@ -67,8 +117,9 @@ async def read_audio(audio: UploadFile) -> bytes:
     finally:
         await audio.close()
 
-    # ESP32 saadab WAV-vormingus monoheli:
-    # 16-bit PCM, 8000 või 16000 Hz.
+    # ESP32 saadab monoheli WAV-vormingus:
+    # PCM16, sagedusega 8000 või 16000 Hz.
+
     try:
         with wave.open(io.BytesIO(data), "rb") as recording:
             channels = recording.getnchannels()
@@ -88,75 +139,137 @@ async def read_audio(audio: UploadFile) -> bytes:
             duration = frame_count / sample_rate
 
             if not 0.3 <= duration <= 15:
-                raise ValueError("Audio must last 0.3 to 15 seconds")
+                raise ValueError("Unsupported audio duration")
 
             frames = recording.readframes(frame_count)
 
-            if len(frames) != frame_count * channels * sample_width:
+            expected_size = (
+                frame_count * channels * sample_width
+            )
+
+            if len(frames) != expected_size:
                 raise ValueError("Incomplete WAV file")
 
     except (wave.Error, EOFError, ValueError):
         raise HTTPException(
             status_code=400,
-            detail="Expected complete mono PCM16 WAV, 8 or 16 kHz, 0.3–15 s"
+            detail=(
+                "Expected complete mono PCM16 WAV, "
+                "8 or 16 kHz, 0.3–15 seconds"
+            )
         )
 
     return bytes(data)
 
 
-async def transcribe(data: bytes) -> str:
-    if audio_lock.locked():
-        raise HTTPException(
-            status_code=429,
-            detail="Server is busy. Try again later."
+# ==========================================
+# OPENAI VIGADE TÖÖTLEMINE
+# ==========================================
+
+def api_error(error: Exception) -> HTTPException:
+    if isinstance(error, APIConnectionError):
+        return HTTPException(
+            status_code=502,
+            detail="Cannot reach OpenAI API"
         )
 
-    async with audio_lock:
-        try:
-            result = await client.audio.transcriptions.create(
-                model=model_name,
-                file=("recording.wav", data, "audio/wav")
+    if isinstance(error, APIStatusError):
+        if error.status_code == 429:
+            return HTTPException(
+                status_code=503,
+                detail="OpenAI quota or rate limit reached"
             )
 
-            return result.text.strip()
+        return HTTPException(
+            status_code=502,
+            detail="OpenAI API request failed"
+        )
 
-        except APIConnectionError:
-            raise HTTPException(
-                status_code=502,
-                detail="Cannot reach transcription API"
-            )
+    return HTTPException(
+        status_code=500,
+        detail="Unexpected server error"
+    )
 
-        except APIStatusError as error:
-            if error.status_code == 429:
-                raise HTTPException(
-                    status_code=503,
-                    detail="API quota or rate limit reached"
-                )
 
-            raise HTTPException(
-                status_code=502,
-                detail="Transcription API request failed"
-            )
+# ==========================================
+# KÕNETUVASTUS
+# ==========================================
 
+async def transcribe(data: bytes) -> str:
+    try:
+        result = await client.audio.transcriptions.create(
+            model=speech_model,
+            file=("recording.wav", data, "audio/wav")
+        )
+
+        return result.text.strip()
+
+    except (APIConnectionError, APIStatusError) as error:
+        raise api_error(error) from error
+
+
+# ==========================================
+# AKTIVEERIMISSÕNA KONTROLL
+# ==========================================
 
 def contains_wake_word(text: str) -> bool:
-    # Eemaldan kirjavahemärgid.
-    # Näiteks "Hei, Robi!" muutub kujule "hei robi".
+    # Muudan teksti väiketähtedeks ja eemaldan kirjavahemärgid.
     normalized = text.casefold()
     normalized = re.sub(r"[^\w\s]", " ", normalized)
     normalized = re.sub(r"\s+", " ", normalized).strip()
 
-    return re.search(r"\bhei\s+robi\b", normalized) is not None
+    # Otsin eraldi sõna "robi".
+    # Näiteks "Robi!", "Robi" ja "Hei Robi" sobivad.
+    # Sõna "robot" ei sobi.
+    return re.search(r"\brobi\b", normalized) is not None
 
+
+# ==========================================
+# AI VASTUSE LOOMINE
+# ==========================================
+
+async def create_answer(question: str) -> str:
+    try:
+        result = await client.responses.create(
+            model=answer_model,
+            instructions=robi_instructions,
+            input=question,
+            max_output_tokens=300,
+            store=False
+        )
+
+        answer = result.output_text.strip()
+
+        if not answer:
+            raise HTTPException(
+                status_code=502,
+                detail="AI returned an empty answer"
+            )
+
+        return answer
+
+    except (APIConnectionError, APIStatusError) as error:
+        raise api_error(error) from error
+
+
+# ==========================================
+# SERVERI OLEKU KONTROLL
+# ==========================================
 
 @app.get("/")
 async def home():
-    # See kontroll ei saada tasulist API-päringut.
+    # See kontroll ei tee tasulist OpenAI päringut.
     return {
         "status": "ok",
-        "service": "Robi speech server"
+        "service": "Robi AI server",
+        "wake_word": "Robi",
+        "version": "2"
     }
 
+
+# ==========================================
+# ROBI AKTIVEERIMINE
+# ==========================================
 
 @app.post("/wake")
 async def detect_wake(
@@ -166,9 +279,16 @@ async def detect_wake(
     check_token(x_robi_token)
 
     data = await read_audio(audio)
-    text = await transcribe(data)
 
-    detected = contains_wake_word(text)
+    if request_lock.locked():
+        raise HTTPException(
+            status_code=429,
+            detail="Server is busy. Try again later."
+        )
+
+    async with request_lock:
+        text = await transcribe(data)
+        detected = contains_wake_word(text)
 
     return {
         "text": text,
@@ -178,6 +298,10 @@ async def detect_wake(
     }
 
 
+# ==========================================
+# KÜSIMUSE TUVASTAMINE JA AI VASTUS
+# ==========================================
+
 @app.post("/question")
 async def read_question(
     audio: UploadFile = File(...),
@@ -186,12 +310,31 @@ async def read_question(
     check_token(x_robi_token)
 
     data = await read_audio(audio)
-    text = await transcribe(data)
 
-    # Praegu tagastan ainult tuvastatud küsimuse.
-    # AI vastuse loomise lisan järgmises etapis.
+    if request_lock.locked():
+        raise HTTPException(
+            status_code=429,
+            detail="Server is busy. Try again later."
+        )
+
+    async with request_lock:
+        # Kõigepealt muudan kasutaja kõne tekstiks.
+        question = await transcribe(data)
+
+        if not question:
+            return {
+                "text": "",
+                "answer": "",
+                "status": "no_speech",
+                "command": "VOICE;DONE"
+            }
+
+        # Seejärel saadan küsimuse AI-le.
+        answer = await create_answer(question)
+
     return {
-        "text": text,
-        "status": "transcribed",
+        "text": question,
+        "answer": answer,
+        "status": "answered",
         "command": "VOICE;DONE"
     }
