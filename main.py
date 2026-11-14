@@ -5,19 +5,35 @@ import re
 import secrets
 import wave
 
-from fastapi import FastAPI, File, Header, HTTPException, UploadFile
-from openai import AsyncOpenAI, APIConnectionError, APIStatusError
+from fastapi import (
+    FastAPI,
+    File,
+    Header,
+    HTTPException,
+    UploadFile,
+)
+from fastapi.responses import Response
+from openai import (
+    AsyncOpenAI,
+    APIConnectionError,
+    APIStatusError,
+)
 
 
 # ==========================================
 # SEADED
 # ==========================================
 
-# Võtmed loen Renderi keskkonnamuutujatest.
-# Salajasi väärtusi sellesse faili ei kirjuta.
+# Salajased võtmed loen Renderi keskkonnamuutujatest.
+# Võtmete väärtusi sellesse faili ei kirjuta.
 
-api_key = os.getenv("OPENAI_API_KEY", "").strip()
-robot_token = os.getenv("ROBI_TOKEN", "").strip()
+api_key = os.getenv(
+    "OPENAI_API_KEY", ""
+).strip()
+
+robot_token = os.getenv(
+    "ROBI_TOKEN", ""
+).strip()
 
 if not api_key:
     raise RuntimeError(
@@ -29,13 +45,11 @@ if len(robot_token) < 24:
         "ROBI_TOKEN must contain at least 24 characters"
     )
 
-# Kõnetuvastuse mudel.
 speech_model = os.getenv(
     "TRANSCRIBE_MODEL",
     "gpt-4o-mini-transcribe"
 ).strip()
 
-# Küsimustele vastamise mudel.
 answer_model = os.getenv(
     "AI_MODEL",
     "gpt-4.1-mini"
@@ -49,18 +63,23 @@ if not speech_model or not answer_model:
 client = AsyncOpenAI(
     api_key=api_key,
     timeout=45.0,
-    max_retries=0
+    max_retries=0,
 )
 
 app = FastAPI(
     title="Robi AI server",
-    version="3-diagnostics"
+    version="4-audio-debug",
 )
 
-# Töötlen korraga ühte päringut.
+# Töötlen korraga ühte häälepäringut.
 request_lock = asyncio.Lock()
 
 max_audio_bytes = 1024 * 1024
+
+# Säilitan ainult viimase kontrollimiseks vajaliku salvestuse.
+# Salvestus asub RAM-is ja kaob serveri taaskäivitamisel.
+last_audio = b""
+last_audio_stage = ""
 
 
 # ==========================================
@@ -93,28 +112,26 @@ või käivitada taimeri, selgita, et see funktsioon pole veel
 # ==========================================
 
 def check_token(token: str | None):
-    # Kontrollin, kas päring sisaldab õiget roboti tokenit.
     if not token:
         raise HTTPException(
             status_code=401,
-            detail="Missing robot token"
+            detail="Missing robot token",
         )
 
-    # Võrdlen baite, et võrdlus töötaks ka Unicode'i korral.
     correct_token = secrets.compare_digest(
         token.encode("utf-8"),
-        robot_token.encode("utf-8")
+        robot_token.encode("utf-8"),
     )
 
     if not correct_token:
         raise HTTPException(
             status_code=401,
-            detail="Invalid robot token"
+            detail="Invalid robot token",
         )
 
 
 # ==========================================
-# HELIFAILI LUGEMINE
+# HELIFAILI LUGEMINE JA KONTROLL
 # ==========================================
 
 async def read_audio(audio: UploadFile) -> bytes:
@@ -132,16 +149,18 @@ async def read_audio(audio: UploadFile) -> bytes:
             if len(data) > max_audio_bytes:
                 raise HTTPException(
                     status_code=413,
-                    detail="Audio is too large. Maximum size is 1 MB"
+                    detail="Audio is too large. Maximum size is 1 MB",
                 )
     finally:
         await audio.close()
 
-    # Kontrollin, kas saabunud fail on sobiv WAV.
-    # Kasutan monoheli: PCM16, 8000 või 16000 Hz.
+    # ESP32 saadab monoheli:
+    # WAV, PCM16, sagedusega 8000 või 16000 Hz.
 
     try:
-        with wave.open(io.BytesIO(data), "rb") as recording:
+        with wave.open(
+            io.BytesIO(data), "rb"
+        ) as recording:
             channels = recording.getnchannels()
             sample_width = recording.getsampwidth()
             sample_rate = recording.getframerate()
@@ -154,21 +173,31 @@ async def read_audio(audio: UploadFile) -> bytes:
                 or sample_rate not in (8000, 16000)
                 or compression != "NONE"
             ):
-                raise ValueError("Unsupported WAV format")
+                raise ValueError(
+                    "Unsupported WAV format"
+                )
 
             duration = frame_count / sample_rate
 
             if not 0.3 <= duration <= 15:
-                raise ValueError("Unsupported audio duration")
+                raise ValueError(
+                    "Unsupported audio duration"
+                )
 
-            frames = recording.readframes(frame_count)
+            frames = recording.readframes(
+                frame_count
+            )
 
             expected_size = (
-                frame_count * channels * sample_width
+                frame_count
+                * channels
+                * sample_width
             )
 
             if len(frames) != expected_size:
-                raise ValueError("Incomplete WAV file")
+                raise ValueError(
+                    "Incomplete WAV file"
+                )
 
     except (wave.Error, EOFError, ValueError):
         raise HTTPException(
@@ -176,7 +205,7 @@ async def read_audio(audio: UploadFile) -> bytes:
             detail=(
                 "Expected complete mono PCM16 WAV, "
                 "8 or 16 kHz, 0.3–15 seconds"
-            )
+            ),
         )
 
     return bytes(data)
@@ -188,33 +217,32 @@ async def read_audio(audio: UploadFile) -> bytes:
 
 def api_error(
     error: Exception,
-    stage: str
+    stage: str,
 ) -> HTTPException:
-
     if isinstance(error, APIConnectionError):
-        # Salajasi võtmeid ega helisalvestist logisse ei kirjuta.
         print(
             f"OpenAI connection error. Stage: {stage}",
-            flush=True
+            flush=True,
         )
 
         return HTTPException(
             status_code=502,
             detail={
                 "stage": stage,
-                "message": "Cannot connect to OpenAI API"
-            }
+                "message": "Cannot connect to OpenAI API",
+            },
         )
 
     if isinstance(error, APIStatusError):
         status = error.status_code
         error_code = None
 
-        # Loen vastusest ainult vea koodi.
+        # Loen ainult vea koodi.
+        # Salajasi võtmeid logisse ei kirjuta.
         if isinstance(error.body, dict):
             error_data = error.body.get(
                 "error",
-                error.body
+                error.body,
             )
 
             if isinstance(error_data, dict):
@@ -226,7 +254,7 @@ def api_error(
         print(
             f"OpenAI error. Stage: {stage}, "
             f"HTTP: {status}, code: {error_code}",
-            flush=True
+            flush=True,
         )
 
         messages = {
@@ -234,7 +262,7 @@ def api_error(
             401: "Check OPENAI_API_KEY in Render",
             403: "OpenAI denied access",
             404: "Check the selected model and its availability",
-            429: "OpenAI quota or rate limit reached"
+            429: "OpenAI quota or rate limit reached",
         }
 
         return HTTPException(
@@ -245,18 +273,33 @@ def api_error(
                 "openai_code": error_code,
                 "message": messages.get(
                     status,
-                    "OpenAI API request failed"
-                )
-            }
+                    "OpenAI API request failed",
+                ),
+            },
         )
 
     return HTTPException(
         status_code=500,
         detail={
             "stage": stage,
-            "message": "Unexpected server error"
-        }
+            "message": "Unexpected server error",
+        },
     )
+
+
+# ==========================================
+# VIIMASE SALVESTUSE SÄILITAMINE
+# ==========================================
+
+def remember_audio(
+    data: bytes,
+    stage: str,
+):
+    global last_audio
+    global last_audio_stage
+
+    last_audio = data
+    last_audio_stage = stage
 
 
 # ==========================================
@@ -265,14 +308,13 @@ def api_error(
 
 async def transcribe(data: bytes) -> str:
     try:
-        # Saadan helifaili kõnetuvastuse mudelile.
         result = await client.audio.transcriptions.create(
             model=speech_model,
             file=(
                 "recording.wav",
                 data,
-                "audio/wav"
-            )
+                "audio/wav",
+            ),
         )
 
         return result.text.strip()
@@ -280,7 +322,7 @@ async def transcribe(data: bytes) -> str:
     except (APIConnectionError, APIStatusError) as error:
         raise api_error(
             error,
-            "transcription"
+            "transcription",
         ) from error
 
 
@@ -289,28 +331,25 @@ async def transcribe(data: bytes) -> str:
 # ==========================================
 
 def contains_wake_word(text: str) -> bool:
-    # Muudan teksti väiketähtedeks.
     normalized = text.casefold()
 
-    # Eemaldan kirjavahemärgid ja liigsed tühikud.
     normalized = re.sub(
         r"[^\w\s]",
         " ",
-        normalized
+        normalized,
     )
 
     normalized = re.sub(
         r"\s+",
         " ",
-        normalized
+        normalized,
     ).strip()
 
     # Otsin eraldi sõna "robi".
-    # "Robi!" ja "Hei Robi" sobivad.
-    # Sõna "robot" ei sobi.
+    # Näiteks "Robi!" ja "Hei Robi" sobivad.
     return re.search(
         r"\brobi\b",
-        normalized
+        normalized,
     ) is not None
 
 
@@ -320,24 +359,25 @@ def contains_wake_word(text: str) -> bool:
 
 async def create_answer(question: str) -> str:
     try:
-        # Saadan tuvastatud küsimuse tekstimudelile.
         result = await client.responses.create(
             model=answer_model,
             instructions=robi_instructions,
             input=question,
             max_output_tokens=300,
-            store=False
+            store=False,
         )
 
-        answer = (result.output_text or "").strip()
+        answer = (
+            result.output_text or ""
+        ).strip()
 
         if not answer:
             raise HTTPException(
                 status_code=502,
                 detail={
                     "stage": "answer",
-                    "message": "AI returned an empty answer"
-                }
+                    "message": "AI returned an empty answer",
+                },
             )
 
         return answer
@@ -345,7 +385,7 @@ async def create_answer(question: str) -> str:
     except (APIConnectionError, APIStatusError) as error:
         raise api_error(
             error,
-            "answer"
+            "answer",
         ) from error
 
 
@@ -355,13 +395,12 @@ async def create_answer(question: str) -> str:
 
 @app.get("/")
 async def home():
-    # See kontroll ei saada OpenAI-le tasulist päringut.
-    # Versiooni järgi näen, kas uus kood on käivitunud.
+    # See kontroll ei tee OpenAI API päringut.
     return {
         "status": "ok",
         "service": "Robi AI server",
         "wake_word": "Robi",
-        "version": "3-diagnostics"
+        "version": "4-audio-debug",
     }
 
 
@@ -372,7 +411,7 @@ async def home():
 @app.post("/wake")
 async def detect_wake(
     audio: UploadFile = File(...),
-    x_robi_token: str | None = Header(default=None)
+    x_robi_token: str | None = Header(default=None),
 ):
     check_token(x_robi_token)
 
@@ -381,10 +420,14 @@ async def detect_wake(
     if request_lock.locked():
         raise HTTPException(
             status_code=429,
-            detail="Server is busy. Try again later."
+            detail="Server is busy. Try again later.",
         )
 
     async with request_lock:
+        # Säilitan heli enne API-päringut.
+        # Nii saan seda kontrollida ka API vea korral.
+        remember_audio(data, "wake")
+
         text = await transcribe(data)
         detected = contains_wake_word(text)
 
@@ -392,18 +435,18 @@ async def detect_wake(
         "text": text,
         "activated": detected,
         "command": "WAKE;1" if detected else "",
-        "next": "record_question" if detected else "wait"
+        "next": "record_question" if detected else "wait",
     }
 
 
 # ==========================================
-# KÜSIMUSE TUVASTAMINE JA AI VASTUS
+# KÜSIMUS JA AI VASTUS
 # ==========================================
 
 @app.post("/question")
 async def read_question(
     audio: UploadFile = File(...),
-    x_robi_token: str | None = Header(default=None)
+    x_robi_token: str | None = Header(default=None),
 ):
     check_token(x_robi_token)
 
@@ -412,11 +455,12 @@ async def read_question(
     if request_lock.locked():
         raise HTTPException(
             status_code=429,
-            detail="Server is busy. Try again later."
+            detail="Server is busy. Try again later.",
         )
 
     async with request_lock:
-        # Kõigepealt muudan kasutaja kõne tekstiks.
+        remember_audio(data, "question")
+
         question = await transcribe(data)
 
         if not question:
@@ -424,15 +468,68 @@ async def read_question(
                 "text": "",
                 "answer": "",
                 "status": "no_speech",
-                "command": "VOICE;DONE"
+                "command": "VOICE;DONE",
             }
 
-        # Seejärel koostab AI küsimusele vastuse.
         answer = await create_answer(question)
 
     return {
         "text": question,
         "answer": answer,
         "status": "answered",
-        "command": "VOICE;DONE"
+        "command": "VOICE;DONE",
     }
+
+
+# ==========================================
+# VIIMASE HELISALVESTUSE ALLALAADIMINE
+# ==========================================
+
+@app.get(
+    "/debug-audio",
+    response_class=Response,
+    responses={
+        200: {
+            "content": {
+                "audio/wav": {
+                    "schema": {
+                        "type": "string",
+                        "format": "binary",
+                    }
+                }
+            },
+            "description": "Latest audio recording",
+        }
+    },
+)
+async def download_debug_audio(
+    x_robi_token: str | None = Header(default=None),
+):
+    check_token(x_robi_token)
+
+    # Võtan viite praegusele salvestusele.
+    data = last_audio
+    stage = last_audio_stage
+
+    if not data:
+        raise HTTPException(
+            status_code=404,
+            detail=(
+                "No recording yet. "
+                "Send audio from ESP32 first."
+            ),
+        )
+
+    filename = f"robi_{stage}_recording.wav"
+
+    # See päring ei kasuta OpenAI API-t.
+    return Response(
+        content=data,
+        media_type="audio/wav",
+        headers={
+            "Content-Disposition": (
+                f'attachment; filename="{filename}"'
+            ),
+            "Cache-Control": "no-store",
+        },
+    )
