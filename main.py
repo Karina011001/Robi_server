@@ -23,14 +23,6 @@ from openai import (
     APIStatusError,
 )
 
-
-# ==========================================
-# SEADED
-# ==========================================
-
-# Salajased võtmed loen Renderi keskkonnamuutujatest.
-# Võtmete väärtusi sellesse faili ei kirjuta.
-
 api_key = os.getenv(
     "OPENAI_API_KEY",
     "",
