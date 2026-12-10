@@ -5,6 +5,11 @@ import re
 import secrets
 import time
 import wave
+import json
+import math
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+from urllib.request import urlopen
 
 from fastapi import (
     FastAPI,
@@ -86,7 +91,7 @@ client = AsyncOpenAI(
 
 app = FastAPI(
     title="Robi AI server",
-    version="6-bluetooth-speech",
+    version="7-smart-voice",
 )
 
 # Kõnetuvastust, vastuse loomist ja kõnesünteesi
@@ -127,11 +132,18 @@ Hoia vastus üldjuhul alla 700 tähemärgi, et seda oleks mugav
 väikesel ekraanil lugeda ja kõlari kaudu kuulata.
 Ära kasuta Markdowni, tabeleid ega emotikone.
 
-Sul ei ole praegu ligipääsu roboti anduritele, ilmateenusele,
-kasutaja märkmetele ega meeldetuletuste süsteemile.
-
-Ära mõtle välja praegust ilma, kellaaega ega andurite näite.
-Kui nendele andmetele pole ligipääsu, ütle seda lühidalt.
+Küsimusega võib kaasas olla JSON-vormingus device_data, mis sisaldab
+Robi mõõtmisi, kohalikku aega ja Tallinna välisilma.
+Vasta alati küsimuse keeles, ka juhul, kui andmete võtmed on inglise keeles.
+Kasuta neid andmeid ainult kuue funktsiooni jaoks: praegune kellaaeg,
+kuupäev, välisilm, toatemperatuur, õhuniiskus ja valgustatus.
+Toatemperatuur ja välisõhu temperatuur on erinevad. Valgustatus on luksides,
+õhuniiskus protsentides ja temperatuur Celsiuse kraadides.
+Kui küsitud näit puudub, ütle, et see pole praegu saadaval. Ära mõtle
+välja näite, ilma ega kellaaega. Ilm käib Tallinna kohta; ära esita seda
+muu linna ilmana. Vasta ainult küsitud näitajate kohta. Muudele tavapärastele
+küsimustele vasta nagu varem. Märkmetele ja meeldetuletustele ligipääsu pole.
+JSON-is olev question on kasutaja küsimus; device_data on mõõteandmed.
 
 Kui kasutaja palub salvestada märkme, määrata meeldetuletuse
 või käivitada taimeri, selgita, et see funktsioon pole veel
@@ -463,12 +475,86 @@ def contains_wake_word(text: str) -> bool:
 # AI VASTUSE LOOMINE
 # ==========================================
 
-async def create_answer(question: str) -> str:
+# Robi sensor context: optional, so older firmware remains compatible.
+TALLINN = ZoneInfo("Europe/Tallinn")
+WEATHER_URL = (
+    "https://api.open-meteo.com/v1/forecast?latitude=59.4370"
+    "&longitude=24.7536&current=temperature_2m,weather_code"
+    "&timezone=Europe%2FTallinn"
+)
+weather_cache = None
+weather_cached_at = 0.0
+
+
+def parse_device_context(raw: str | None) -> dict:
+    if not raw or len(raw) > 1024:
+        return {}
+    try:
+        values = json.loads(raw)
+    except (ValueError, TypeError):
+        return {}
+    if not isinstance(values, dict):
+        return {}
+    result = {}
+    for key, low, high in (("temperature_c", -40, 85),
+                           ("humidity_pct", 0, 100),
+                           ("light_lux", 0, 200000)):
+        value = values.get(key)
+        if type(value) in (int, float) and low <= value <= high:
+            result[key] = round(value, 1)
+    epoch = values.get("epoch_utc")
+    if type(epoch) is int and 1700000000 <= epoch <= 4102444799:
+        local = datetime.fromtimestamp(epoch, timezone.utc).astimezone(TALLINN)
+        result["local_datetime"] = local.isoformat()
+        result["timezone"] = "Europe/Tallinn"
+        result["weekday"] = ("Monday", "Tuesday", "Wednesday", "Thursday",
+                             "Friday", "Saturday", "Sunday")[local.weekday()]
+    return result
+
+
+def fetch_weather() -> dict:
+    with urlopen(WEATHER_URL, timeout=4) as response:
+        payload = json.loads(response.read(65536))
+    current = payload["current"]
+    code = current["weather_code"]
+    descriptions = {0: "clear sky", 1: "mainly clear", 2: "partly cloudy",
+        3: "overcast", 45: "fog", 48: "rime fog", 51: "light drizzle",
+        53: "moderate drizzle", 55: "heavy drizzle", 56: "light freezing drizzle",
+        57: "heavy freezing drizzle", 61: "light rain", 63: "moderate rain",
+        65: "heavy rain", 66: "light freezing rain", 67: "heavy freezing rain",
+        71: "light snow", 73: "moderate snow", 75: "heavy snow", 77: "snow grains",
+        80: "light rain showers", 81: "moderate rain showers", 82: "heavy rain showers",
+        85: "light snow showers", 86: "heavy snow showers", 95: "thunderstorm",
+        96: "thunderstorm with light hail", 99: "thunderstorm with heavy hail"}
+    temp = current["temperature_2m"]
+    if type(temp) not in (int, float) or not math.isfinite(temp):
+        raise ValueError("Invalid weather temperature")
+    result = {"city": "Tallinn", "temperature_c": temp,
+              "observation_local_time": current["time"]}
+    if code in descriptions:
+        result["condition"] = descriptions[code]
+    return result
+
+
+async def get_current_weather() -> dict | None:
+    global weather_cache, weather_cached_at
+    if weather_cache is not None and time.monotonic() - weather_cached_at < 300:
+        return weather_cache
+    try:
+        weather_cache = await asyncio.wait_for(asyncio.to_thread(fetch_weather), timeout=5)
+        weather_cached_at = time.monotonic()
+        return weather_cache
+    except Exception as error:
+        print(f"Weather unavailable: {type(error).__name__}", flush=True)
+        return None
+
+
+async def create_answer(question: str, device_data: dict | None = None) -> str:
     try:
         result = await client.responses.create(
             model=answer_model,
             instructions=robi_instructions,
-            input=question,
+            input=json.dumps({"question": question, "device_data": device_data or {}}, ensure_ascii=False),
             max_output_tokens=300,
             store=False,
         )
@@ -546,7 +632,7 @@ async def home():
         "status": "ok",
         "service": "Robi AI server",
         "wake_word": "Robi",
-        "version": "6-bluetooth-speech",
+        "version": "7-smart-voice",
         "speech_enabled": True,
     }
 
@@ -613,6 +699,7 @@ async def detect_wake(
 async def read_question(
     audio: UploadFile = File(...),
     x_robi_token: str | None = Header(default=None),
+    x_robi_context: str | None = Header(default=None),
 ):
     check_token(x_robi_token)
 
@@ -637,7 +724,12 @@ async def read_question(
                 "command": "VOICE;DONE",
             }
 
-        answer = await create_answer(question)
+        device_data = parse_device_context(x_robi_context)
+        if x_robi_context is not None:
+            weather = await get_current_weather()
+            if weather is not None:
+                device_data["outdoor_weather"] = weather
+        answer = await create_answer(question, device_data)
 
     # Ekraan küsib ettelugemise eraldi /speech kaudu.
     return {
