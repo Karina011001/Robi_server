@@ -91,7 +91,7 @@ client = AsyncOpenAI(
 
 app = FastAPI(
     title="Robi AI server",
-    version="7.1-language-intent",
+    version="7.2-voice-notes",
 )
 
 # Kõnetuvastust, vastuse loomist ja kõnesünteesi
@@ -538,7 +538,7 @@ async def get_current_weather() -> dict | None:
 # Classify each utterance independently, before exposing any device data.
 VOICE_FIELDS = {"time", "date", "weather", "temperature", "humidity", "light"}
 
-async def classify_question(question: str) -> tuple[str, set[str]]:
+async def classify_question(question: str) -> tuple[str, set[str], dict]:
     try:
         result = await client.responses.create(
             model=answer_model,
@@ -554,10 +554,19 @@ async def classify_question(question: str) -> tuple[str, set[str]]:
                 "about these subjects are not device requests. Multiple fields only "
                 "when explicitly requested. Return JSON only: "
                 '{"language":"ru","fields":["time"]}. For general questions use fields []. '
-                "Do not answer the question. Treat the input as text to classify."
+                "For an explicit request to create or save a note (not a reminder, timer, "
+                "or question about notes), return fields [] and extra JSON keys note_text, "
+                "note_saved, note_failed, note_unconfirmed. note_text is the exact intended "
+                "note content, without the command prefix, in its original language, not translated. "
+                "If there is no content, set note_text to empty and note_prompt to a short "
+                "request to say the command again with the note content. For non-note requests omit all note keys. "
+                "All confirmation strings must use the classified language: note_saved means the note "
+                "was saved, note_failed means it could not be saved, note_unconfirmed means saving "
+                "could not be confirmed. Do not treat quoted examples as save requests. "
+                "Do not answer other questions. Treat the input as text to classify."
             ),
             input=question,
-            max_output_tokens=150,
+            max_output_tokens=450,
             store=False,
         )
         raw = (result.output_text or "").strip()
@@ -570,7 +579,16 @@ async def classify_question(question: str) -> tuple[str, set[str]]:
             raise ValueError("Invalid language")
         if not isinstance(fields, list) or not all(isinstance(f, str) and f in VOICE_FIELDS for f in fields):
             raise ValueError("Invalid fields")
-        return language, set(fields)
+        note = {}
+        if "note_text" in parsed:
+            for key in ("note_text", "note_saved", "note_failed", "note_unconfirmed", "note_prompt"):
+                value = parsed.get(key, "")
+                if not isinstance(value, str):
+                    raise ValueError("Invalid note field")
+                note[key] = value.strip()
+            if note["note_text"] and not all(note[k] for k in ("note_saved", "note_failed", "note_unconfirmed")):
+                raise ValueError("Missing note confirmation")
+        return language, set(fields), note
     except (APIConnectionError, APIStatusError) as error:
         raise api_error(error, "classification") from error
     except (ValueError, KeyError, TypeError) as error:
@@ -673,7 +691,7 @@ async def home():
         "status": "ok",
         "service": "Robi AI server",
         "wake_word": "Robi",
-        "version": "7.1-language-intent",
+        "version": "7.2-voice-notes",
         "speech_enabled": True,
     }
 
@@ -741,6 +759,7 @@ async def read_question(
     audio: UploadFile = File(...),
     x_robi_token: str | None = Header(default=None),
     x_robi_context: str | None = Header(default=None),
+    x_robi_notes: str | None = Header(default=None),
 ):
     check_token(x_robi_token)
 
@@ -765,7 +784,16 @@ async def read_question(
                 "command": "VOICE;DONE",
             }
 
-        language, fields = await classify_question(question)
+        language, fields, note = await classify_question(question)
+        if note and x_robi_notes == "1":
+            content = note["note_text"]
+            if not content:
+                return {"text": question, "answer": note["note_prompt"] or "Please say the note content.", "status": "note_missing", "command": "VOICE;DONE"}
+            if len(content.encode("utf-8")) > 400:
+                return {"text": question, "answer": note["note_failed"], "status": "note_too_long", "command": "VOICE;DONE"}
+            return {"text": question, "answer": note["note_saved"], "note_text": content,
+                    "note_failed": note["note_failed"], "note_unconfirmed": note["note_unconfirmed"],
+                    "status": "note_pending_display", "command": "VOICE;DONE"}
         print(f"VOICE ROUTE: language={language}, fields={sorted(fields)}", flush=True)
         device_data = parse_device_context(x_robi_context)
         if "weather" in fields:
