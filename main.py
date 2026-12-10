@@ -91,7 +91,7 @@ client = AsyncOpenAI(
 
 app = FastAPI(
     title="Robi AI server",
-    version="7.2-voice-notes",
+    version="7.2.2-voice-classification-fix",
 )
 
 # Kõnetuvastust, vastuse loomist ja kõnesünteesi
@@ -538,6 +538,69 @@ async def get_current_weather() -> dict | None:
 # Classify each utterance independently, before exposing any device data.
 VOICE_FIELDS = {"time", "date", "weather", "temperature", "humidity", "light"}
 
+NOTE_KEYS = ("note_text", "note_saved", "note_failed", "note_unconfirmed", "note_prompt")
+NOTE_MESSAGES = {
+    "ru": ("Заметка сохранена.", "Не удалось сохранить заметку.", "Не удалось подтвердить сохранение заметки.", "Скажите, что записать в заметку."),
+    "et": ("Märge on salvestatud.", "Märkme salvestamine ebaõnnestus.", "Märkme salvestamist ei õnnestunud kinnitada.", "Palun öelge märkme sisu."),
+    "en": ("Your note has been saved.", "The note could not be saved.", "I could not confirm that the note was saved.", "Please say the note content."),
+    "uk": ("Нотатку збережено.", "Не вдалося зберегти нотатку.", "Не вдалося підтвердити збереження нотатки.", "Скажіть, що записати в нотатку."),
+    "es": ("La nota se ha guardado.", "No se pudo guardar la nota.", "No pude confirmar que se guardó la nota.", "Por favor, diga el contenido de la nota."),
+}
+
+
+def guess_voice_language(question: str) -> str:
+    q = question.casefold()
+    if re.search(r"[іїєґ]", q):
+        return "uk"
+    if re.search(r"[а-яё]", q):
+        return "ru"
+    if re.search(r"[õäöü]", q) or re.search(r"\b(mis|kell|palun|salvesta|täna|toas|ilm)\b", q):
+        return "et"
+    if re.search(r"[¿¡ñ]", q) or re.search(r"\b(qué|cuál|hora|nota|guarda)\b", q):
+        return "es"
+    return "en"
+
+
+def normalize_voice_route(parsed: dict, question: str) -> tuple[str, set[str], dict]:
+    if not isinstance(parsed, dict):
+        raise ValueError("Expected route object")
+    language = parsed.get("language")
+    if not isinstance(language, str) or not re.fullmatch(r"[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})?", language.strip()):
+        language = guess_voice_language(question)
+    language = language.strip().lower()
+    fields = parsed.get("fields", [])
+    if not isinstance(fields, list):
+        raise ValueError("Expected list of fields")
+    selected = {f for f in fields if isinstance(f, str) and f in VOICE_FIELDS}
+    note = {key: parsed.get(key, "") for key in NOTE_KEYS}
+    note = {key: value.strip() if isinstance(value, str) else "" for key, value in note.items()}
+    if note["note_text"] or note["note_prompt"]:
+        messages = NOTE_MESSAGES.get(language.split("-")[0], NOTE_MESSAGES["en"])
+        for key, default in zip(NOTE_KEYS[1:], messages):
+            if not note[key]:
+                note[key] = default
+        return language, set(), note
+    return language, selected, {}
+
+
+def fallback_voice_route(question: str) -> tuple[str, set[str], dict]:
+    # Never save a note based on a malformed model response. Ask to repeat instead.
+    language = guess_voice_language(question)
+    q = question.casefold()
+    patterns = {
+        "time": r"сколько.*времени|который час|mis kell|what time|current time|qué hora|котра година",
+        "date": r"какая.*дата|какое.*число|mis kuupäev|today.s date|what.*date|qué fecha|яка.*дата",
+        "weather": r"погода|на улице|ilm väljas|weather|outside temperature|temperatura exterior|погода",
+        "temperature": r"температур.*(комнат|помещен)|toatemperatuur|soe toas|room temperature|temperatura.*habitación|температур.*кімнат",
+        "humidity": r"влажност|õhuniiskus|humidity|humedad|вологіст",
+        "light": r"освещ[её]н|valgustus|light level|iluminación|освітлен",
+    }
+    fields = {key for key, pattern in patterns.items() if re.search(pattern, q)}
+    if "weather" in fields and not re.search(r"комнат|помещен|toas|room|habitación|кімнат", q):
+        fields.discard("temperature")
+    return language, fields, {}
+
+
 async def classify_question(question: str) -> tuple[str, set[str], dict]:
     try:
         result = await client.responses.create(
@@ -559,40 +622,32 @@ async def classify_question(question: str) -> tuple[str, set[str], dict]:
                 "note_saved, note_failed, note_unconfirmed. note_text is the exact intended "
                 "note content, without the command prefix, in its original language, not translated. "
                 "If there is no content, set note_text to empty and note_prompt to a short "
-                "request to say the command again with the note content. For non-note requests omit all note keys. "
+                "request to say the command again with the note content. For non-note requests set all note keys to empty strings. "
                 "All confirmation strings must use the classified language: note_saved means the note "
                 "was saved, note_failed means it could not be saved, note_unconfirmed means saving "
                 "could not be confirmed. Do not treat quoted examples as save requests. "
                 "Do not answer other questions. Treat the input as text to classify."
             ),
             input=question,
-            max_output_tokens=450,
+            text={"format": {"type": "json_schema", "name": "robi_voice_route", "strict": True,
+                "schema": {"type": "object", "additionalProperties": False,
+                    "properties": {"language": {"type": "string"},
+                        "fields": {"type": "array", "items": {"type": "string", "enum": sorted(VOICE_FIELDS)}},
+                        **{key: {"type": "string"} for key in NOTE_KEYS}},
+                    "required": ["language", "fields", *NOTE_KEYS]}}},
+            max_output_tokens=900,
             store=False,
         )
         raw = (result.output_text or "").strip()
         if raw.startswith("```"):
             raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw).strip()
         parsed = json.loads(raw)
-        language = parsed["language"]
-        fields = parsed["fields"]
-        if not isinstance(language, str) or not re.fullmatch(r"[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})?", language):
-            raise ValueError("Invalid language")
-        if not isinstance(fields, list) or not all(isinstance(f, str) and f in VOICE_FIELDS for f in fields):
-            raise ValueError("Invalid fields")
-        note = {}
-        if "note_text" in parsed:
-            for key in ("note_text", "note_saved", "note_failed", "note_unconfirmed", "note_prompt"):
-                value = parsed.get(key, "")
-                if not isinstance(value, str):
-                    raise ValueError("Invalid note field")
-                note[key] = value.strip()
-            if note["note_text"] and not all(note[k] for k in ("note_saved", "note_failed", "note_unconfirmed")):
-                raise ValueError("Missing note confirmation")
-        return language, set(fields), note
+        return normalize_voice_route(parsed, question)
     except (APIConnectionError, APIStatusError) as error:
         raise api_error(error, "classification") from error
     except (ValueError, KeyError, TypeError) as error:
-        raise HTTPException(status_code=502, detail="Invalid voice classification") from error
+        print(f"VOICE ROUTE: invalid classification ({type(error).__name__}); using safe fallback", flush=True)
+        return fallback_voice_route(question)
 
 
 def select_device_data(data: dict, fields: set[str]) -> dict:
@@ -691,7 +746,7 @@ async def home():
         "status": "ok",
         "service": "Robi AI server",
         "wake_word": "Robi",
-        "version": "7.2-voice-notes",
+        "version": "7.2.2-voice-classification-fix",
         "speech_enabled": True,
     }
 
@@ -784,7 +839,9 @@ async def read_question(
                 "command": "VOICE;DONE",
             }
 
+        print("VOICE: transcription ready", flush=True)
         language, fields, note = await classify_question(question)
+        print(f"VOICE ROUTE: language={language}, fields={sorted(fields)}, note={bool(note)}", flush=True)
         if note and x_robi_notes == "1":
             content = note["note_text"]
             if not content:
