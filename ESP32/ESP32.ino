@@ -45,7 +45,7 @@ volatile uint32_t robiTtsHttpStarted = 0;
 //WI-FI AND SERVER
 
 //Wi-Fi settings are saved in non-volatile memory
-const char* robotToken = "60110012210Karina.Piir.5503678.49805202229";
+const char* robotToken = "TOKEN";
 const char* serverAddress = "https://robi-server.onrender.com";
 
 //SENSOR ESP32 CONNECTIONS
@@ -131,7 +131,7 @@ bool buttonActivated = false;
 
 //The display uses this protected access point to send network settings and alerts
 const char* robiPairApSsid = "Robi-Link-6C6886";
-const char* robiPairPassword = "p4WekWQtSjX7yOAJVMutuKAJ";
+const char* robiPairPassword = "pair_password";
 WebServer robiProvisionServer(80);
 Preferences wifiStore;
 //Store new Wi-Fi settings temporarily until the connection succeeds
