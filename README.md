@@ -15,16 +15,16 @@ Main features
   
 Hardware
 Component	Purpose
-ESP32-3248S035	Touchscreen and user interface
-ESP32 DevKit	Sensor and audio control
-DHT11	Temperature and humidity
-BH1750	Light level
-MAX30102	Heart rate and SpO₂ estimation
-DS3231	Real-time clock
-MAX9814	Microphone
-MAX98357A and 3 W speaker	Audio output
-LED and push button	Notifications and activation
-18650 battery and Battery Shield V8	Power supply
+- ESP32-3248S035 - Touchscreen and user interface
+- ESP32 DevKit - Sensor and audio control
+- DHT11 -	Temperature and humidity
+- BH1750 -	Light level
+- MAX30102 - Heart rate and SpO₂ estimation
+- DS3231 -	Real-time clock
+- MAX9814 -	Microphone
+- MAX98357A -  and 3 W speaker	Audio output
+- LED and push button	Notifications and activation
+- 18650 battery and Battery Shield V8	Power supply
   
 Software and design
 - Arduino IDE and C++ – ESP32 firmware
