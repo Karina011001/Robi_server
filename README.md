@@ -44,7 +44,7 @@ Future development
 
 Robi is a prototype, not a medical device. Some functions require an internet connection and further testing.
 
-Author
+Author:
 Karina Piir
 
 
