@@ -42,7 +42,7 @@ Future development
 - Add more AI and offline functions
 - Test the device with its intended users
 
-Robi is a prototype, not a medical device. Some functions require an internet connection and further testing.
+It is a prototype, not a medical device. Some functions require an internet connection and further testing.
 
 Author:
 Karina Piir
