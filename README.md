@@ -43,10 +43,8 @@ Future development
 - Test the device with its intended users
 
 Robi is a prototype, not a medical device. Some functions require an internet connection and further testing.
+
 Author
 Karina Piir
- 
 
-Graduation thesis: Prototype of a multifunctional desktop assistant based on artificial intelligence
 
-Supervisor: Sergei Pavlov
